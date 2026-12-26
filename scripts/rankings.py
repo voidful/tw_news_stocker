@@ -1,5 +1,6 @@
 """Headline matching and calendar-day rollups shared by refresh and offline replay."""
 import csv
+import hashlib
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -99,8 +100,7 @@ def publish(directory: Path, records, names):
                     totals[code] += float(row["per_company"].get(code, 0))
         codes = sorted(hits, key=lambda c: (-round(totals[c], 4), -hits[c], c))
         filename = f"leaderboard_{window}d.csv"
-        doc.extend([f"## {window} 天", "", f"{start} 至 {end}，有新聞的日期共 {covered} 天。"
-                    f"[下載全部 {len(codes)} 家]({filename})", ""])
+        section = len(doc)
         if codes:
             doc.extend(["| 排名 | 代碼 | 簡稱 | 分數 | 提及 |", "|---:|---:|---|---:|---:|"])
         else:
@@ -115,6 +115,10 @@ def publish(directory: Path, records, names):
                 writer.writerow([i, code, score, hits[code], name, start, as_of, through, covered])
                 if i <= 15:
                     doc.append(f"| {i} | {code} | {name} | {score:g} | {hits[code]} |")
+        # Version links by content because a static host may cache CSVs longer than JSON.
+        version = hashlib.sha256((directory / filename).read_bytes()).hexdigest()[:12]
+        doc[section:section] = [f"## {window} 天", "", f"{start} 至 {end}，有新聞的日期共 {covered} 天。"
+                                f"[下載全部 {len(codes)} 家]({filename}?v={version})", ""]
         doc.append("")
     (directory / "leaderboards.md").write_text("\n".join(doc), encoding="utf-8")
     return end

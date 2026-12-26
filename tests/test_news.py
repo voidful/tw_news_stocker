@@ -1,4 +1,5 @@
 import csv
+import hashlib
 from datetime import date
 import json
 from pathlib import Path
@@ -65,7 +66,10 @@ class TestNews(unittest.TestCase):
             root = Path(tmp)
             publish(root, rows, self.names)
             for window in (1, 3, 5, 10, 30, 60):
-                with (root / f"leaderboard_{window}d.csv").open(encoding="utf-8-sig") as f:
+                file = root / f"leaderboard_{window}d.csv"
+                version = hashlib.sha256(file.read_bytes()).hexdigest()[:12]
+                self.assertIn(file.name + "?v=" + version, (root / "leaderboards.md").read_text(encoding="utf-8"))
+                with file.open(encoding="utf-8-sig") as f:
                     first, second = list(csv.DictReader(f))
                 self.assertEqual(first["as_of"], "2026-12-26")
                 self.assertEqual((first["code"], first["hits"]), ("2330", "2"))
