@@ -42,12 +42,5 @@ jobs:
           cp -f outputs/sensitivity_radar_top.csv docs/data/ || true
           cp -f outputs/robustness_summary.md docs/data/ || true
 
-      - name: Commit & push if changed
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit --amend --no-edit
-            git push --force
-          fi
+      - name: Publish generated data without rewriting history
+        run: bash scripts/publish_data.sh

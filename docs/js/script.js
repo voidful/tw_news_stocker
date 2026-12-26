@@ -1,352 +1,345 @@
-const LS_KEY_WL = "twnews_watchlist";
+"use strict";
 
-function getWatchlist() {
+const $ = id => document.getElementById(id);
+const dayMs = 86400000;
+const watchKey = "twnews_watchlist";
+const watch = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem(watchKey));
+  if (Array.isArray(saved)) saved.forEach(code => watch.add(String(code)));
+} catch { /* The watchlist also works in memory. */ }
+
+function node(tag, text = "", css = "") {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  if (css) item.className = css;
+  return item;
+}
+
+function button(text, action, css = "secondary") {
+  const element = node("button", text, css);
+  element.onclick = action;
+  return element;
+}
+
+function taipei(ts) {
+  return new Date(Date.parse(ts) + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ");
+}
+
+function shift(day, delta) {
+  return new Date(Date.parse(day + "T00:00Z") + delta * dayMs).toISOString().slice(0, 10);
+}
+
+function publisher(item) {
+  if (item.publisher) return item.publisher;
+  const title = item.title || "";
+  const suffix = title.lastIndexOf(" - ");
+  return suffix >= 0 ? title.slice(suffix + 3) : item.source_host || "來源未標示";
+}
+
+function safeLink(link) {
   try {
-    return JSON.parse(localStorage.getItem(LS_KEY_WL) || "[]");
-  } catch (e) {
-    return [];
+    const url = new URL(link);
+    return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+  } catch { return ""; }
+}
+
+async function readJson(path) {
+  const response = await fetch("./data/" + path, {cache: "no-cache"});
+  if (!response.ok) throw new Error(path);
+  return response.json();
+}
+
+const cache = new Map();
+function loadDay(day) {
+  if (!cache.has(day)) {
+    cache.set(day, readJson("news/" + day + ".json").then(rows => {
+      if (!Array.isArray(rows)) throw new Error(day);
+      return rows;
+    }).catch(error => {
+      cache.delete(day);
+      throw error;
+    }));
   }
+  return cache.get(day);
 }
 
-function setWatchlist(arr) {
-  localStorage.setItem(LS_KEY_WL, JSON.stringify(Array.from(new Set(arr))));
+let dates = [], names = {}, weights = {}, news = [], current = [], latestDay = "";
+let generation = 0, visible = 0;
+
+function notice(text) {
+  $("warning").textContent = text;
+  $("warning").hidden = !text;
 }
 
-function addSparkline(el, series) {
-  const c = document.createElement("canvas");
-  c.width = 120;
-  c.height = 28;
-  c.style.marginLeft = "8px";
-  el.appendChild(c);
-  const xs = series.map(r => r.date);
-  const ys = series.map(r => r.score);
+function score(row, code) {
+  const value = Number(row.per_company?.[code] ?? 0);
+  const mode = $("trustMask").value;
+  const side = value < 0 ? "neg" : "pos";
+  const weight = weights[row.source_host];
+  const factor = Number(typeof weight === "number" ? weight : weight?.[side] ?? 1);
+  return mode === "both" || mode === side ? value * factor : value;
+}
 
-  // Check if Chart is defined (it should be loaded via CDN)
-  if (typeof Chart !== 'undefined') {
-    new Chart(c.getContext("2d"), {
-      type: "line",
-      data: {
-        labels: xs,
-        datasets: [{
-          data: ys,
-          pointRadius: 0,
-          tension: 0.3,
-          borderColor: ys[ys.length - 1] >= 0 ? '#059669' : '#dc2626', // Color based on last value
-          backgroundColor: 'transparent'
-        }]
-      },
-      options: {
-        responsive: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: { enabled: false }
-        },
-        scales: {
-          x: { display: false },
-          y: { display: false }
-        },
-        elements: {
-          line: { borderWidth: 1.5 }
-        },
-        animation: false
-      }
-    });
+function format(value) {
+  return (value > 0 ? "+" : "") + value.toFixed(2);
+}
+
+function codesFor(item, query) {
+  let codes = (item.codes || []).map(String);
+  if ($("wlOnly").checked) codes = codes.filter(code => watch.has(code));
+  if (!query) return codes;
+  if (/^\d{4,6}$/.test(query)) return codes.filter(code => code === query);
+  const selected = codes.filter(code => code.includes(query) ||
+    normalize(names[code] || "").includes(query));
+  if (selected.length) return selected;
+  return normalize(item.title || "").includes(query) ? codes : [];
+}
+
+function normalize(s) {
+  return s.trim().toLowerCase().replaceAll("臺", "台");
+}
+
+function article(item, codes) {
+  const div = node("article", "", "entry");
+  const meta = node("div", "", "meta");
+  meta.append(node("span", publisher(item)), node("time", taipei(item.ts)));
+  div.append(meta);
+  const link = safeLink(item.link);
+  const title = node(link ? "a" : "span", item.title || "（無標題）");
+  if (link) {
+    title.href = link;
+    title.target = "_blank";
+    title.rel = "noopener noreferrer";
   }
+  div.append(title);
+  const tags = node("div", "", "meta");
+  for (const code of codes) {
+    const label = [code, names[code], format(score(item, code))].filter(Boolean).join(" ");
+    tags.append(button(label, () => { $("q").value = code; render(); }, "secondary tag"));
+  }
+  if (codes.length) div.append(tags);
+  return div;
 }
 
-async function main() {
-  const daysSel = document.getElementById("range");
-  const srcFreqEl = document.getElementById("srcFreq");
-  const trustEl = document.getElementById("trustMask");
-  const perStockN = document.getElementById("perStockN");
-  const wlOnly = document.getElementById("wlOnly");
-  const qEl = document.getElementById("q");
-  const btnExport = document.getElementById("btnExport");
-  const asofEl = document.getElementById("asof");
+function chart(code, rows) {
+  const days = +$("range").value;
+  if (days < 2) return null;
+  const totals = new Map();
+  for (const item of rows) {
+    const day = taipei(item.ts).slice(0, 10);
+    totals.set(day, (totals.get(day) || 0) + score(item, code));
+  }
+  const series = Array.from({length: days}, (_, i) =>
+    totals.get(shift($("endDate").value, i - days + 1)) || 0);
+  const peak = Math.max(1, ...series.map(Math.abs));
+  const canvas = node("canvas");
+  canvas.width = 88;
+  canvas.height = 26;
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", "每日標題分數 " + series.map(format).join("、"));
+  const ctx = canvas.getContext("2d");
+  ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  series.forEach((v, i) => ctx.lineTo(1 + i * 86 / (days - 1), 13 - v * 11 / peak));
+  ctx.stroke();
+  return canvas;
+}
 
-  // Show loading state
-  asofEl.textContent = "載入資料中...";
+function rankRow({code, total, rows}) {
+  const li = node("li");
+  const header = node("div", "", "row");
+  const sign = total === 0 ? "" : total > 0 ? "positive" : "negative";
+  header.append(node("strong", code + " " + (names[code] || "")),
+    node("span", format(total), "score " + sign));
+  const graph = chart(code, rows);
+  if (graph) header.append(graph);
+  const tracked = watch.has(code);
+  const star = button(tracked ? "★ 取消" : "☆ 追蹤", () => {
+    if (tracked) watch.delete(code);
+    else watch.add(code);
+    render();
+    try { localStorage.setItem(watchKey, JSON.stringify([...watch])); }
+    catch { notice("此瀏覽器僅能在本頁暫存觀察名單。"); }
+  });
+  star.setAttribute("aria-label", star.textContent + " " + code);
+  star.setAttribute("aria-pressed", String(tracked));
+  const list = node("div");
+  list.hidden = true;
+  const k = Math.min(rows.length, 50, Math.max(1, Math.floor(+$("perStockN").value || 5)));
+  const expand = button("看 " + k + " 則", () => {
+    if (list.hidden) list.replaceChildren(...rows.slice(0, k).map(item => article(item, [code])));
+    list.hidden = !list.hidden;
+    expand.textContent = list.hidden ? "看 " + k + " 則" : "收合";
+    expand.setAttribute("aria-expanded", String(!list.hidden));
+  });
+  expand.setAttribute("aria-expanded", "false");
+  header.append(star, expand);
+  li.append(header, list);
+  return li;
+}
 
-  // 1. Load metadata and daily sentiment
-  const [newsIndex, daily, sw] = await Promise.all([
-    fetch("./data/news_index.json").then(r => r.json()).catch(() => []),
-    fetch("./data/daily_sentiment.json").then(r => r.json()).catch(() => []),
-    fetch("./data/source_weights.json").then(r => r.json()).catch(() => ({}))
-  ]);
+function showMore() {
+  const batch = current.slice(visible, visible + 40);
+  for (const {item, codes} of batch) $("news").append(article(item, codes));
+  visible += batch.length;
+  $("more").hidden = visible >= current.length;
+  $("more").textContent = "顯示更多（已顯示 " + visible + " / " + current.length + "）";
+}
 
-  if (!Array.isArray(newsIndex) || newsIndex.length === 0) {
-    asofEl.textContent = "無法載入新聞索引。";
+function render() {
+  if (!latestDay || !$("endDate").value || !$("endDate").validity.valid) return;
+  const query = normalize($("q").value);
+  const k = $("srcFreq").value;
+  const counts = new Map();
+  news.forEach(item => counts.set(publisher(item), (counts.get(publisher(item)) || 0) + 1));
+  const allowed = new Set([...counts].sort((a, b) => b[1] - a[1])
+    .slice(0, k === "top5" ? 5 : 10).map(pair => pair[0]));
+  const groups = new Map();
+  current = [];
+  for (const item of news) {
+    if (k !== "all" && !allowed.has(publisher(item))) continue;
+    const codes = codesFor(item, query);
+    if (!codes.length && ($("wlOnly").checked || /^\d{4,6}$/.test(query) ||
+        (query && !normalize(item.title || "").includes(query)))) continue;
+    current.push({item, codes});
+    for (const code of codes) {
+      if (!groups.has(code)) groups.set(code, {code, total: 0, rows: []});
+      const group = groups.get(code);
+      group.total += score(item, code);
+      group.rows.push(item);
+    }
+  }
+  const rows = [...groups.values()];
+  rows.forEach(r => { r.total = Math.round(r.total * 10000) / 10000; });
+  const byVolume = (a, b) => b.rows.length - a.rows.length || a.code.localeCompare(b.code);
+  for (const [id, sign] of [["toppos", 1], ["topneg", -1]]) {
+    const list = rows.filter(r => r.total * sign > 0)
+      .sort((a, b) => sign * (b.total - a.total) || byVolume(a, b)).slice(0, 15);
+    $(id).replaceChildren(...list.map(rankRow));
+    if (!list.length) $(id).append(node("li", "此篩選下沒有符合的公司", "empty"));
+  }
+  document.querySelector("#rankings .grid").hidden = !rows.some(r => r.total !== 0);
+  const zeros = rows.filter(r => r.total === 0).sort(byVolume);
+  $("zeros").replaceChildren(...zeros.map(rankRow));
+  $("zeroCount").textContent = zeros.length + " 家";
+  $("neutral").hidden = !zeros.length;
+  $("neutral").open = zeros.length > 0 && zeros.length <= 3;
+  $("rankings").hidden = !groups.size;
+  const end = $("endDate").value;
+  $("asof").textContent = shift(end, 1 - +$("range").value) + " 至 " + end +
+    "　符合條件新聞 " + current.length + " 則，涉及 " + groups.size + " 家公司";
+  $("news").replaceChildren();
+  $("btnExport").disabled = !current.length;
+  visible = 0;
+  showMore();
+  if (!current.length) $("news").append(node("p", $("wlOnly").checked && !watch.size
+    ? "觀察名單還是空的。取消勾選後，可在公司旁按「追蹤」。"
+    : "找不到相符新聞。請試試公司名稱、其他日期或重設篩選。", "empty"));
+}
+
+async function loadRange() {
+  const request = ++generation;
+  const end = $("endDate").value;
+  const days = +$("range").value;
+  current = [];
+  news = [];
+  $("btnExport").disabled = true;
+  $("retry").hidden = true;
+  $("more").hidden = $("rankings").hidden = true;
+  $("news").replaceChildren();
+  notice("");
+  if (!end || !$("endDate").validity.valid) {
+    $("asof").textContent = "請選擇收錄範圍內的截止日。";
     return;
   }
-
-  // 2. Determine which files to load based on selected range
-  // Default range is 7 days
-  let currentDays = +daysSel.value;
-
-  async function loadNewsForRange(days) {
-    const targetDates = newsIndex.slice(0, days + 2); // Fetch a bit more to be safe
-    const requests = targetDates.map(date =>
-      fetch(`./data/news/${date}.json`).then(r => r.json()).catch(() => [])
-    );
-    const results = await Promise.all(requests);
-    return results.flat();
-  }
-
-  let news = await loadNewsForRange(currentDays);
-
-  const wl = new Set(getWatchlist());
-
-  // 來源頻數 Top-K
-  function topHosts(k) {
-    const cnt = {};
-    news.forEach(n => {
-      const h = n.source_host || (n.link ? new URL(n.link).host : "");
-      cnt[h] = (cnt[h] || 0) + 1;
-    });
-    return Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, k).map(x => x[0]);
-  }
-
-  // 取得來源可信度權重
-  function weightForHost(host, val) {
-    const w = sw[host];
-    if (w == null) return 1.0;
-    if (typeof w === "number") return w;
-    const sgn = (val >= 0) ? "pos" : "neg";
-    return (w[sgn] != null) ? Number(w[sgn]) : 1.0;
-  }
-
-  function filterNews() {
-    const days = +daysSel.value;
-    const now = new Date();
-    const mask = srcFreqEl.value;
-    const allowHosts = mask === "all" ? null : new Set(topHosts(mask === "top5" ? 5 : 10));
-    const q = (qEl.value || "").trim().toLowerCase();
-
-    return news.filter(x => {
-      if (now - new Date(x.ts) > days * 24 * 3600 * 1000) return false;
-      const host = x.source_host || (x.link ? new URL(x.link).host : "");
-      if (allowHosts && !allowHosts.has(host)) return false;
-      if (wlOnly.checked) {
-        const has = (x.codes || []).some(c => wl.has(c));
-        if (!has) return false;
-      }
-      if (!q) return true;
-      const inCodes = (x.codes || []).some(c => c.toLowerCase().includes(q));
-      const inTitle = (x.title || "").toLowerCase().includes(q);
-      return inCodes || inTitle;
-    });
-  }
-
-  function seriesFor(code, days) {
-    const end = new Date();
-    const arr = [];
-    for (let i = days - 1; i >= 0; --i) {
-      const d = new Date(end - i * 24 * 3600 * 1000);
-      const ds = d.toISOString().slice(0, 10);
-      arr.push({ date: ds, score: 0 });
-    }
-    const sub = daily.filter(r => r.code === code);
-    const idx = new Map(arr.map((r, i) => [r.date, i]));
-    sub.forEach(r => {
-      if (idx.has(r.date)) arr[idx.get(r.date)].score += +r.score || 0;
-    });
-    return arr;
-  }
-
-  function aggByCode(items) {
-    const mode = trustEl.value; // off / pos / neg / both
-    const m = {};
-    items.forEach(n => {
-      const host = n.source_host || (n.link ? new URL(n.link).host : "");
-      let s = +n.sent_score || 0;
-      if (mode !== "off" && s !== 0) {
-        const applyPos = (mode === "pos" || mode === "both") && s > 0;
-        const applyNeg = (mode === "neg" || mode === "both") && s < 0;
-        if (applyPos || applyNeg) {
-          s = s * weightForHost(host, s);
-        }
-      }
-      (n.codes || []).forEach(c => {
-        m[c] = (m[c] || 0) + s;
-      });
-    });
-    return Object.entries(m).map(([code, score]) => ({ code, score }));
-  }
-
-  function recentNewsFor(code, items, k) {
-    return items
-      .filter(n => (n.codes || []).includes(code))
-      .sort((a, b) => new Date(b.ts) - new Date(a.ts))
-      .slice(0, k);
-  }
-
-  async function render() {
-    // Check if we need to load more data
-    const selectedDays = +daysSel.value;
-    if (selectedDays > currentDays) {
-      asofEl.textContent = "載入更多資料中...";
-      news = await loadNewsForRange(selectedDays);
-      currentDays = selectedDays;
-    }
-
-    const items = filterNews();
-    const rows = aggByCode(items);
-    const days = +daysSel.value;
-    const kList = Math.max(1, Math.min(50, +perStockN.value || 5));
-
-    const rows2 = wlOnly.checked ? rows.filter(r => wl.has(r.code)) : rows;
-
-    const topp = rows2.filter(r => r.score >= 0).sort((a, b) => b.score - a.score).slice(0, 15);
-    const topn = rows2.filter(r => r.score < 0).sort((a, b) => a.score - b.score).slice(0, 15);
-
-    asofEl.textContent = `符合條件新聞 ${items.length} 則，股票數 ${rows2.length}` + (wlOnly.checked ? "（觀察名單）" : "");
-
-    const fmt = v => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2));
-    const toppEl = document.getElementById("toppos");
-    toppEl.innerHTML = "";
-    const topnEl = document.getElementById("topneg");
-    topnEl.innerHTML = "";
-
-    function mkRow(target, r) {
-      const li = document.createElement("li");
-
-      // Info container
-      const info = document.createElement("div");
-      info.style.display = "flex";
-      info.style.alignItems = "center";
-      info.style.flex = "1";
-
-      const scoreBadge = document.createElement("span");
-      scoreBadge.className = `badge ${r.score >= 0 ? "pos" : "neg"}`;
-      scoreBadge.textContent = fmt(r.score);
-
-      const codeTag = document.createElement("code");
-      codeTag.className = "tag";
-      codeTag.textContent = r.code;
-
-      info.appendChild(scoreBadge);
-      info.appendChild(codeTag);
-
-      // Sparkline
-      addSparkline(info, seriesFor(r.code, Math.max(7, days)));
-
-      li.appendChild(info);
-
-      // Actions container
-      const actions = document.createElement("div");
-      actions.style.marginLeft = "auto";
-      actions.style.display = "flex";
-      actions.style.alignItems = "center";
-
-      const watch = document.createElement("button");
-      watch.className = "secondary";
-      const isOn = wl.has(r.code);
-      watch.textContent = isOn ? "★ 取消" : "☆ 追蹤";
-      watch.onclick = () => {
-        if (wl.has(r.code)) wl.delete(r.code); else wl.add(r.code);
-        setWatchlist(Array.from(wl));
-        render();
-      };
-
-      const btnToggle = document.createElement("button");
-      btnToggle.className = "linklike";
-      btnToggle.style.marginLeft = "1rem";
-      btnToggle.textContent = `展開 ${kList} 則`;
-
-      actions.appendChild(watch);
-      actions.appendChild(btnToggle);
-      li.appendChild(actions);
-
-      const detailWrap = document.createElement("div");
-      detailWrap.className = "details";
-      detailWrap.style.display = "none";
-      detailWrap.style.flexBasis = "100%"; // Force new line
-
-      btnToggle.onclick = () => {
-        if (detailWrap.style.display === "none") {
-          detailWrap.style.display = "block";
-          btnToggle.textContent = "收合";
-          const list = recentNewsFor(r.code, items, kList);
-          detailWrap.innerHTML = list.map(n => {
-            const s = +n.sent_score || 0;
-            const badge = `<span class="badge ${s >= 0 ? "pos" : "neg"}">${fmt(s)}</span>`;
-            const host = n.source_host || (n.link ? new URL(n.link).host : "");
-            return `<div><small class="host">${n.ts} · ${host}</small><br>
-              ${badge} <a href="${n.link || "#"}" target="_blank">${n.title || "(無標題)"}</a></div>`;
-          }).join("");
-        } else {
-          detailWrap.style.display = "none";
-          btnToggle.textContent = `展開 ${kList} 則`;
-        }
-      };
-
-      li.appendChild(detailWrap);
-      target.appendChild(li);
-    }
-
-    topp.forEach(r => mkRow(toppEl, r));
-    topn.forEach(r => mkRow(topnEl, r));
-
-    // 最新新聞
-    const newsEl = document.getElementById("news");
-    newsEl.innerHTML = "";
-    const sorted = [...items].sort((a, b) => new Date(b.ts) - new Date(a.ts));
-    sorted.slice(0, 300).forEach(n => {
-      const s = +n.sent_score || 0;
-      const badge = `<span class="badge ${s >= 0 ? "pos" : "neg"}">${fmt(s)}</span>`;
-      const codes = (n.codes || []).map(c => `<code class="tag">${c}</code>`).join(" ");
-      const host = n.source_host || (n.link ? new URL(n.link).host : "");
-      const div = document.createElement("article");
-      div.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-            <h5 style="margin-bottom:.3rem; flex:1;"><a href="${n.link || "#"}" target="_blank">${n.title || "(無標題)"}</a></h5>
-            <small class="host" style="white-space:nowrap; margin-left:1rem;">${n.ts}</small>
-        </div>
-        <div style="margin-top:0.5rem;">
-            <small class="host">${host}</small>
-            <span style="margin:0 0.5rem;">|</span>
-            ${badge} ${codes}
-        </div>
-      `;
-      newsEl.appendChild(div);
-    });
-  }
-
-  [srcFreqEl, trustEl, wlOnly].forEach(el => el.onchange = render);
-  daysSel.onchange = render; // This will trigger data loading if needed
-  perStockN.oninput = render;
-  qEl.oninput = () => {
-    clearTimeout(window._t);
-    window._t = setTimeout(render, 200);
-  };
-  btnExport.onclick = () => {
-    const items = filterNews();
-    const rows = items.flatMap(n => {
-      const s = +n.sent_score || 0;
-      return (n.codes || [""]).map(c => ({
-        ts: n.ts,
-        code: c,
-        score: s,
-        title: n.title || "",
-        link: n.link || "",
-        host: n.source_host || ""
-      }));
-    });
-    const header = "ts,code,score,title,link,host\n";
-    const body = rows.map(r => [
-      r.ts, r.code, r.score,
-      `"${(r.title || "").replace(/"/g, '""')}"`,
-      r.link, r.host
-    ].join(",")).join("\n");
-    const blob = new Blob([header + body], { type: "text/csv;charset=utf-8" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "news_sentiment_export.csv";
-    a.click();
-    URL.revokeObjectURL(a.href);
-  };
-
+  $("asof").textContent = "載入資料中…";
+  const start = shift(end, 1 - days);
+  const buckets = dates.filter(day => shift(start, -1) <= day && day <= end);
+  const parts = await Promise.allSettled(buckets.map(loadDay));
+  if (request !== generation) return;
+  const failed = parts.filter(part => part.status === "rejected").length;
+  news = parts.flatMap(part => part.value || []).filter(row => {
+    const date = taipei(row.ts).slice(0, 10);
+    return date >= start && date <= end;
+  }).sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+  const seen = new Set(news.map(row => taipei(row.ts).slice(0, 10)));
+  const warnings = [];
+  if (failed) warnings.push(failed + " 個日檔載入失敗，畫面與匯出僅含已載入的新聞。");
+  if (seen.size < days) warnings.push("期間內有 " + (days - seen.size) + " 天沒有收錄記錄。");
+  if (start < shift(latestDay, -59)) warnings.push("日期超出近期 60 天重算範圍，舊新聞可能缺少代號或使用早期規則。");
+  $("retry").hidden = !failed;
+  notice(warnings.join(" "));
   render();
 }
 
-document.addEventListener("DOMContentLoaded", main);
+function csvCell(value) {
+  let s = String(value);
+  if (typeof value === "string" && /^[\s]*[=+@-]/.test(s)) s = "'" + s;
+  return '"' + s.replaceAll('"', '""') + '"';
+}
+
+function exportCsv() {
+  const rows = [["ts", "code", "score", "title", "link", "host", "taipei_time", "publisher", "name"]];
+  for (const {item, codes} of current) {
+    for (const code of codes.length ? codes : [""]) {
+      rows.push([item.ts, code, code ? score(item, code) : "", item.title, safeLink(item.link),
+        item.source_host || "", taipei(item.ts), publisher(item), names[code] || ""]);
+    }
+  }
+  const csv = rows.map(row => row.map(csvCell).join(",")).join("\r\n");
+  const url = URL.createObjectURL(new Blob(["\uFEFF", csv], {type: "text/csv;charset=utf-8"}));
+  const a = node("a");
+  a.href = url;
+  a.download = "tw-news-" + $("endDate").value + "-" + $("range").value + "d.csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function main() {
+  $("retry").onclick = () => location.reload();
+  try {
+    const [index, companies, sourceWeights] = await Promise.all([
+      readJson("news_index.json"), readJson("company_names.json"),
+      readJson("source_weights.json").catch(() => ({}))
+    ]);
+    dates = index;
+    names = companies.names;
+    weights = sourceWeights;
+    const latest = await loadDay(dates[0]);
+    const last = Math.max(...latest.map(item => Date.parse(item.ts)));
+    latestDay = taipei(new Date(last).toISOString()).slice(0, 10);
+    $("latest").textContent = "最新收錄 " + taipei(new Date(last).toISOString()) + "（台灣時間） ";
+    $("latest").append(node("span", Date.now() - last > dayMs ? "距今超過一天" : "末日可能未收齊"));
+    $("endDate").max = latestDay;
+    $("endDate").min = dates[dates.length - 1];
+    $("endDate").value = latestDay;
+    if (!Object.keys(weights).length) {
+      $("trustMask").disabled = true;
+      $("trustMask").options[0].textContent = "未提供權重";
+    }
+    $("retry").onclick = loadRange;
+    $("reset").onclick = () => {
+      $("q").value = "";
+      $("endDate").value = latestDay;
+      $("range").value = "7";
+      $("wlOnly").checked = false;
+      $("srcFreq").value = "all";
+      $("trustMask").value = "off";
+      $("perStockN").value = "5";
+      loadRange();
+    };
+    for (const id of ["srcFreq", "trustMask", "wlOnly"]) $(id).onchange = render;
+    for (const id of ["q", "perStockN"]) $(id).oninput = render;
+    for (const id of ["endDate", "range"]) $(id).onchange = loadRange;
+    $("btnExport").onclick = exportCsv;
+    $("more").onclick = showMore;
+    await loadRange();
+  } catch {
+    $("asof").textContent = "新聞索引或公司資料載入失敗，請檢查連線再試一次。";
+    $("retry").hidden = false;
+  }
+}
+
+main();

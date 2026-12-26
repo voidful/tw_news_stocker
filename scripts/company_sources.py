@@ -51,7 +51,7 @@ def extract_code_and_name(row: dict):
     code, name = None, None
     for k in code_keys:
         if k in row and isinstance(row[k], str):
-            m = re.search(r"\d{4,5}", row[k])
+            m = re.search(r"\d{4,6}", row[k])
             if m:
                 code = m.group(0)
                 break
@@ -89,7 +89,7 @@ def fetch_companies(cache_path: Path) -> List[dict]:
         rows = []
         for tr in soup.select("table tr"):
             tds = [td.get_text(strip=True) for td in tr.find_all("td")]
-            if len(tds) >= 2 and re.fullmatch(r"\d{4,5}", tds[0]):
+            if len(tds) >= 2 and re.fullmatch(r"\d{4,6}", tds[0]):
                 rows.append({"公司代號": tds[0], "公司名稱": tds[1]})
         if rows:
             twse = rows
@@ -122,3 +122,54 @@ def fetch_companies(cache_path: Path) -> List[dict]:
         pass
 
     return companies
+
+
+# MOPS publishes one CSV for each market. Keep only symbols and short names.
+MARKETS = {
+    "listed": "https://mopsfin.twse.com.tw/opendata/t187ap03_L.csv",
+    "otc": "https://mopsfin.twse.com.tw/opendata/t187ap03_O.csv",
+}
+
+
+def read_symbols(content):
+    import csv
+    from io import StringIO
+
+    rows = csv.DictReader(StringIO(content.decode("utf-8-sig")))
+    names = {}
+    dates = set()
+    for row in rows:
+        code = row["公司代號"].strip()
+        name = row["公司簡稱"].strip()
+        if re.fullmatch(r"\d{4,6}", code) and name:
+            names[code] = name
+            dates.add(row["出表日期"].strip())
+    if len(dates) != 1 or not names:
+        raise ValueError("missing or inconsistent MOPS report date")
+    return dates.pop(), names
+
+
+def load_symbols(path, refresh=False):
+    """Refresh both markets together. Never replace a complete cache with one market."""
+    snapshot = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if refresh or not snapshot:
+        try:
+            names = {}
+            dates = {}
+            for market, url in MARKETS.items():
+                response = requests.get(url, timeout=20)
+                response.raise_for_status()
+                dates[market], rows = read_symbols(response.content)
+                if len(rows) < 500 or names.keys() & rows.keys():
+                    raise ValueError(f"incomplete or conflicting {market} response")
+                names.update(rows)
+            snapshot = {"sources": MARKETS, "dates": dates, "names": dict(sorted(names.items()))}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except (requests.RequestException, ValueError, KeyError, AttributeError) as exc:
+            if not snapshot:
+                raise
+            print(f"Company refresh failed ({type(exc).__name__}). Using snapshot {snapshot['dates']}.")
+    if not snapshot.get("names"):
+        raise ValueError("no company names available")
+    return snapshot

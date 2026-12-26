@@ -22,7 +22,10 @@ jobs:
       - name: Install deps
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-news.txt
+
+      - name: Check date boundaries, matching and reports
+        run: python -m unittest discover -s tests
 
       - name: Run pipeline
         env:
@@ -30,20 +33,5 @@ jobs:
         run: |
           python scripts/fetch_and_rank.py
 
-      - name: Publish data to docs/
-        run: |
-          mkdir -p docs/data
-          cp -f outputs/*.csv docs/data/ || true
-          cp -f outputs/*.md docs/data/ || true
-          cp -f outputs/*.json docs/data/ || true
-          cp -f config/*.json docs/data/ || true
-
-      - name: Commit & push if changed
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit --amend --no-edit
-            git push --force
-          fi
+      - name: Publish generated data without rewriting history
+        run: bash scripts/publish_data.sh

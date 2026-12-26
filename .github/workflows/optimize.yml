@@ -23,6 +23,7 @@ jobs:
         env:
           TZ: "Asia/Taipei"
         run: |
+          mkdir -p outputs
           python scripts/optimize.py
       - name: Publish optimize outputs to docs/
         run: |
@@ -30,12 +31,6 @@ jobs:
           cp -f outputs/optimize_report.md docs/data/ || true
           cp -f config/aggregation.json docs/data/ || true
           cp -f config/source_weights.json docs/data/ || true
-      - name: Commit & push if changed
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit --amend --no-edit
-            git push --force
-          fi
+          cp -f outputs/source_weights_history.json docs/data/ || true
+      - name: Publish generated data without rewriting history
+        run: bash scripts/publish_data.sh optimize

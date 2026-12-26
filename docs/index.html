@@ -3,76 +3,83 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>簡化版｜情緒 × 股票 消息面</title>
-  <!-- Chart.js -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <!-- Custom CSS -->
-  <link rel="stylesheet" href="css/style.css">
+  <title>台股新聞查詢與標題統計</title>
+  <link rel="stylesheet" href="css/style.css?v=8bd47a">
+  <script src="js/script.js?v=8bd47a" defer></script>
 </head>
 <body>
   <main class="container">
-    <h2>市場情緒快照</h2>
-
-    <!-- 控制列 -->
-    <div class="ctrl">
-      <label>期間
-        <select id="range">
-          <option value="1">24小時</option>
-          <option value="3">3天</option>
-          <option value="7" selected>7天</option>
-          <option value="30">30天</option>
-        </select>
-      </label>
-
-      <label>來源頻數篩選
-        <select id="srcFreq">
-          <option value="all" selected>全部</option>
-          <option value="top5">Top 5 來源</option>
-          <option value="top10">Top 10 來源</option>
-        </select>
-      </label>
-
-      <label>可信度權重
-        <select id="trustMask">
-          <option value="off" selected>關閉</option>
-          <option value="pos">只套正向</option>
-          <option value="neg">只套負向</option>
-          <option value="both">正負皆套</option>
-        </select>
-      </label>
-
-      <label>每檔展開
-        <input id="perStockN" type="number" value="5" min="1" max="50" style="width:5rem"> 則新聞
-      </label>
-
-      <label style="flex-direction:row; align-items:center; gap:0.5rem; cursor:pointer;">
-        <input id="wlOnly" type="checkbox"> 
-        <span>只看觀察名單</span>
-      </label>
-
-      <input id="q" type="search" placeholder="搜尋代號或標題關鍵字…" style="flex:1 1 240px">
-
-      <button id="btnExport" class="secondary">匯出 CSV</button>
-    </div>
-
-    <p class="mono" style="color:var(--text-muted); margin-bottom:1.5rem;"><span id="asof"></span></p>
-
-    <div class="grid">
-      <article>
-        <h4 style="color:var(--pos-color);">Top 正向（前 15）</h4>
-        <ol id="toppos" class="list"></ol>
-      </article>
-      <article>
-        <h4 style="color:var(--neg-color);">Top 負向（前 15）</h4>
-        <ol id="topneg" class="list"></ol>
-      </article>
-    </div>
-
-    <h3>最新新聞（符合條件的全部）</h3>
-    <div id="news" class="list" style="max-height:none; overflow:visible;"></div>
+    <header>
+      <div>
+        <h1>台股新聞查詢</h1>
+        <p id="latest">正在確認新聞收錄時間…</p>
+      </div>
+      <a href="#newsTitle">跳至新聞 ↓</a>
+    </header>
+    <section class="panel" aria-label="新聞篩選">
+      <div class="ctrl">
+        <label class="query">股票或關鍵字
+          <input id="q" type="search" placeholder="例：2330、台積電、半導體" autocomplete="off">
+        </label>
+        <label>截止日（台灣時間）<input type="date" id="endDate" required></label>
+        <label>含截止日
+          <select id="range">
+            <option value="1">當日</option>
+            <option value="3">3 天</option>
+            <option value="5">5 天</option>
+            <option value="7" selected>7 天</option>
+            <option value="10">10 天</option>
+            <option value="30">30 天</option>
+            <option value="60">60 天</option>
+          </select>
+        </label>
+        <button id="btnExport" disabled>匯出 CSV</button>
+      </div>
+      <div class="tools">
+        <button id="reset" class="secondary">重設篩選</button>
+        <label class="check"><input id="wlOnly" type="checkbox">只看觀察名單</label>
+        <details>
+          <summary>更多選項</summary>
+          <div class="extra">
+            <label>報導數最多的來源
+              <select id="srcFreq">
+                <option value="all">全部</option>
+                <option value="top5">前 5 名</option>
+                <option value="top10">前 10 名</option>
+              </select>
+            </label>
+            <label>來源權重
+              <select id="trustMask">
+                <option value="off">關閉</option>
+                <option value="pos">只套正向</option>
+                <option value="neg">只套負向</option>
+                <option value="both">正負皆套</option>
+              </select>
+            </label>
+            <label>每檔展開則數<input id="perStockN" type="number" value="5" min="1" max="50"></label>
+          </div>
+        </details>
+      </div>
+    </section>
+    <p role="status" id="asof">載入資料中…</p>
+    <p id="warning" role="alert" hidden></p>
+    <button id="retry" class="secondary" hidden>重新載入</button>
+    <section id="rankings" aria-labelledby="rankTitle">
+      <h2 id="rankTitle">標題分數</h2>
+      <p class="note">依每家公司附近的關鍵字加總。零分表示未命中關鍵字或正負抵銷。資料可能不完整，僅供查找新聞。</p>
+      <div class="grid">
+        <article class="panel"><h3 class="positive">正向前 15 名</h3><ol id="toppos"></ol></article>
+        <article class="panel"><h3 class="negative">負向前 15 名</h3><ol id="topneg"></ol></article>
+      </div>
+      <details class="panel" id="neutral">
+        <summary>合計零分 <span id="zeroCount"></span></summary>
+        <ul id="zeros"></ul>
+      </details>
+    </section>
+    <h2 id="newsTitle" tabindex="-1">新聞與來源</h2>
+    <div id="news"></div>
+    <button id="more" class="secondary" hidden>顯示更多</button>
+    <footer>時間依收錄檔案的時間戳換算。早期記錄可能存在時差，請以原始報導為準。<a href="https://github.com/voidful/tw_news_stocker#readme">資料與計算方式</a></footer>
   </main>
-
-  <!-- Custom JS -->
-  <script src="js/script.js"></script>
 </body>
 </html>

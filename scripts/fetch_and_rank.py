@@ -5,24 +5,24 @@ import re
 
 import json
 
-import time
+import os
+import calendar
+import argparse
+import requests
 import hashlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from collections import defaultdict
 
 import feedparser
-from bs4 import BeautifulSoup
 from urllib.parse import urlparse
 
-# ML-based sentiment analysis
-try:
-    from transformers import AutoTokenizer, AutoModelForSequenceClassification
-    import torch
-    ML_AVAILABLE = True
-except ImportError:
-    ML_AVAILABLE = False
-    print("Warning: transformers/torch not available, using keyword-based sentiment")
+if __package__:
+    from .company_sources import load_symbols
+    from .rankings import Matcher, TAIPEI, WINDOWS, day_of, publish, timestamp
+else:
+    from company_sources import load_symbols
+    from rankings import Matcher, TAIPEI, WINDOWS, day_of, publish, timestamp
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data"
@@ -30,12 +30,8 @@ CONF_DIR = ROOT / "config"
 DOCS_DIR = ROOT / "docs"
 DOCS_DATA = DOCS_DIR / "data"
 NEWS_DIR = DOCS_DATA / "news"  # New directory for daily news
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-DOCS_DATA.mkdir(parents=True, exist_ok=True)
-NEWS_DIR.mkdir(parents=True, exist_ok=True)
 
 NEWS_LOG = DATA_DIR / "news_log.jsonl"
-# NEWS_JSON = DOCS_DATA / "news_compact.json" # Deprecated
 NEWS_INDEX = DOCS_DATA / "news_index.json" # New index file
 DAILY_JSON = DOCS_DATA / "daily_sentiment.json"
 TODAY_JSON = DOCS_DATA / "today.json"
@@ -205,9 +201,6 @@ def load_sentiment_model():
     """
     global _sentiment_model, _sentiment_tokenizer
     
-    if not ML_AVAILABLE:
-        return None, None
-    
     if _sentiment_model is not None and _sentiment_tokenizer is not None:
         return _sentiment_tokenizer, _sentiment_model
     
@@ -215,7 +208,7 @@ def load_sentiment_model():
         model_name = "voidful/albert_chinese_small_sentiment"
         print(f"Loading sentiment model: {model_name}...")
         # Use BertTokenizer as recommended for this specific model
-        from transformers import BertTokenizer
+        from transformers import AutoModelForSequenceClassification, BertTokenizer
         _sentiment_tokenizer = BertTokenizer.from_pretrained(model_name)
         _sentiment_model = AutoModelForSequenceClassification.from_pretrained(model_name)
         _sentiment_model.eval()  # Set to evaluation mode
@@ -238,6 +231,7 @@ def predict_sentiment_ml(text: str, tokenizer, model):
         inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512, padding=True)
         
         # Get prediction
+        import torch
         with torch.no_grad():
             outputs = model(**inputs)
             logits = outputs.logits
@@ -437,216 +431,157 @@ def score_sentence_ml(sent: str, comp_kp: dict, alias_to_codes: dict, tokenizer,
 # ------------------------------
 # Main
 # ------------------------------
-def main():
-    # 1) Feeds
-    conf_feeds = load_json_if_exists(CONF_DIR / "feeds.json", None)
-    urls = conf_feeds if isinstance(conf_feeds, list) and conf_feeds else DEFAULT_FEEDS
-
-    # 2) Company aliases & sentiment lexicon
-    alias_to_codes = load_company_alias()
-    # comp_kp 保留接口（目前未用到，預留進階規則）
-    comp_kp = {}
-    pos_lex, neg_lex = load_sentiment_lexicon()
-    senti_kp = {"pos": [normalize_for_match(w) for w in pos_lex],
-                "neg": [normalize_for_match(w) for w in neg_lex]}
-
-    # 3) Source weights
-    src_weights = load_source_weights()
-    
-    # 4) Load ML sentiment model
-    print("Initializing sentiment analysis model...")
-    tokenizer, model = load_sentiment_model()
-    if tokenizer and model:
-        print("Using ML-based sentiment analysis")
-    else:
-        print("Using keyword-based sentiment analysis (fallback)")
-
-    # 5) Load existing records to avoid duplicates
-    # Strategy: Read all daily files to build seen_ids.
-    # Also read legacy news_compact.json if it exists and migrate it.
-    all_news = []
-    seen_ids = set()
-
-    # Load from daily files
-    for f in NEWS_DIR.glob("*.json"):
-        records = load_json_if_exists(f, [])
-        for r in records:
-            if r.get("id") and r.get("id") not in seen_ids:
-                seen_ids.add(r["id"])
-                all_news.append(r)
 
 
+def feed_urls():
+    if os.getenv("RSS_URL", "").strip():
+        return [os.environ["RSS_URL"].strip()]
+    configured = load_json_if_exists(CONF_DIR / "feeds.json", None)
+    if isinstance(configured, list) and configured:
+        return configured
+    path = CONF_DIR / "rss_sources.txt"
+    if path.is_file():
+        return [line.strip() for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+    return DEFAULT_FEEDS
 
-    added = 0
-    with NEWS_LOG.open("a", encoding="utf-8") as logf:
-        for u in urls:
-            feed = feedparser.parse(u)
-            entries = feed.entries or []
-            for e in entries:
-                title = (e.get("title") or "").strip()
-                summary = (e.get("summary") or e.get("description") or "").strip()
-                link = (e.get("link") or "").strip()
-                raw = f"{title}\n{summary}"
-                text = BeautifulSoup(raw, "html.parser").get_text()
-                text = normalize_for_match(text)
 
-                # 時間
-                ts = None
-                for key in ("published", "updated"):
-                    if e.get(key):
-                        try:
-                            ts = datetime.fromtimestamp(time.mktime(e.get(key + "_parsed")), tz=timezone.utc)
-                            break
-                        except Exception:
-                            try:
-                                ts = datetime.fromisoformat(e.get(key))
-                                break
-                            except Exception:
-                                pass
-                if ts is None:
-                    ts = datetime.now(timezone.utc)
+def entry_time(entry):
+    for field in ("published", "updated"):
+        parsed = entry.get(field + "_parsed")
+        if parsed:
+            # feedparser returns a UTC tuple even when the runner uses Asia/Taipei.
+            return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
+        if entry.get(field):
+            try:
+                return timestamp({"ts": entry[field]}).astimezone(timezone.utc)
+            except ValueError:
+                continue
+    return datetime.now(timezone.utc)
 
-                # 來源 host
-                try:
-                    source_host = urlparse(link).netloc or ""
-                except Exception:
-                    source_host = ""
 
-                # 來源權重（正負分在 score_sentence 內決定；這裡以 1.0 打底）
-                src_w = 1.0  # 給 score_sentence 用；若你要直接整體加權，可把 sw 放進該函數
-                # 切句
-                sent_list = split_sentences(text, SENT_SPLIT)
-
-                per_company = {}
-                details_all = []
-                art_pos = 0.0
-                art_neg = 0.0
-
-                for sent in sent_list:
-                    # Use ML-based scoring if model is available, otherwise fallback to keyword-based
-                    if tokenizer and model:
-                        sc, det = score_sentence_ml(sent, comp_kp, alias_to_codes, tokenizer, model, src_w=src_w)
-                    else:
-                        sc, det = score_sentence(sent, comp_kp, alias_to_codes, senti_kp, src_w=src_w)
-                    # 聚合公司分數
-                    for k, v in sc.items():
-                        per_company[k] = per_company.get(k, 0.0) + float(v)
-
-                    # 累積逐句明細（容錯）
-                    det = det or []
-                    for d in det:
-                        d.setdefault("ctype", "unknown")
-                        d.setdefault("clause_w", 1.0)
-                        d.setdefault("neg_adj", 1.0)
-                        d.setdefault("src_w", src_w)
-                        # 文章層級情緒累計（final 為單句對單股貢獻，這裡只計總強度）
-                        val = float(d.get("final", 0.0) or 0.0)
-                        if val >= 0:
-                            art_pos += val
-                        else:
-                            art_neg += val
-                    details_all.extend(det)
-
-                # 單文檔上限截斷（避免極端）
-                per_company = cap_scores(per_company, MAX_PER_ARTICLE_ABS)
-
-                # 建立新聞 ID
-                nid = make_news_id(title, link)
-                if nid in seen_ids:
-                    continue
-
-                rec = {
-                    "id": nid,
-                    "ts": ts.isoformat(),
-                    "title": title,
-                    "link": link,
-                    "source_host": source_host,            # 前端直接使用
-                    "codes": sorted(per_company.keys()),   # 可能為空，仍保存
-                    "per_company": per_company,            # 可能為空
-                    "sent_pos": round(art_pos, 3),
-                    "sent_neg": round(art_neg, 3),
-                    "sent_score": round(art_pos + art_neg, 3),
-                    "detail": details_all
-                }
-
-                # 一律保存
-                all_news.append(rec)
-                logf.write(json.dumps({
-                    "ts": rec["ts"],
-                    "title": title,
-                    "link": link,
-                    "per_company_raw": per_company,
-                    "sent_score": rec["sent_score"],
-                    "source_host": source_host
-                }, ensure_ascii=False) + "\n")
-                added += 1
-                seen_ids.add(nid)
-
-    # 5) Persist news split by day
-    # Group by date
-    news_by_date = defaultdict(list)
-    for n in all_news:
-        if not isinstance(n, dict) or not n.get("ts"):
+def fetch_rows(urls, seen):
+    received = False
+    for url in urls:
+        try:
+            response = requests.get(url, timeout=25)
+            response.raise_for_status()
+            entries = feedparser.parse(response.content).entries
+        except requests.RequestException as exc:
+            print(f"RSS {urlparse(url).hostname}: {type(exc).__name__}")
             continue
-        try:
-            # Parse TS to get YYYY-MM-DD
-            # Handle both Z and +00:00
-            ts_str = n["ts"].replace("Z", "+00:00")
-            dt = datetime.fromisoformat(ts_str)
-            date_str = dt.date().isoformat()
-            news_by_date[date_str].append(n)
-        except Exception:
+        received |= bool(entries)
+        for entry in entries:
+            title = (entry.get("title") or "").strip()
+            link = (entry.get("link") or "").strip()
+            if not title or urlparse(link).scheme not in {"http", "https"}:
+                continue
+            nid = make_news_id(title, link)
+            if nid in seen:
+                continue
+            seen.add(nid)
+            source = entry.get("source") or {}
+            host = urlparse(source.get("href") or link).hostname or ""
+            yield {"id": nid, "ts": entry_time(entry).isoformat(), "title": title,
+                   "link": link, "publisher": source.get("title", ""), "source_host": host,
+                   "codes": [], "per_company": {}, "sent_pos": 0.0, "sent_neg": 0.0,
+                   "sent_score": 0.0, "detail": []}
+    if not received:
+        raise RuntimeError("No RSS entries received. Existing publication left in place.")
+
+
+def score_headline(row, matcher, lexicon, model_pair=(None, None)):
+    # Exclude a trailing publisher and avoid attributing another headline in
+    # the RSS summary to a company. Preserve a neutral mention for lookup.
+    title = row["title"].rsplit(" - ", 1)[0]
+    values = defaultdict(float)
+    details = []
+    for sentence in split_sentences(title):
+        aliases = matcher.find(sentence)
+        if not aliases:
             continue
+        for codes in aliases.values():
+            for code in codes:
+                values[code] += 0.0
+        if model_pair[1] is not None:
+            scores, evidence = score_sentence_ml(sentence, {}, aliases, *model_pair)
+        else:
+            scores, evidence = score_sentence(sentence, {}, aliases, lexicon)
+        for code, score in scores.items():
+            values[code] += score
+        details.extend(evidence)
+    scores = {code: round(value, 4) for code, value in cap_scores(values).items()}
+    row.update(codes=sorted(scores), per_company=scores, detail=details,
+               sent_pos=round(sum(max(v, 0) for v in scores.values()), 4),
+               sent_neg=round(sum(min(v, 0) for v in scores.values()), 4),
+               sent_score=round(sum(scores.values()), 4))
 
-    # Write daily files
-    available_dates = []
-    for date_str, items in news_by_date.items():
-        # Sort items by TS within the day
-        items.sort(key=lambda x: x.get("ts", ""))
-        p = NEWS_DIR / f"{date_str}.json"
-        write_json(p, items)
-        available_dates.append(date_str)
 
-    # Write today.json (Taiwan date, newest to oldest)
-    tz_tw = timezone(timedelta(hours=8))
-    today_tw = datetime.now(tz_tw).date()
-    
-    today_items = []
-    for n in all_news:
-        try:
-            ts_str = n["ts"].replace("Z", "+00:00")
-            dt_utc = datetime.fromisoformat(ts_str)
-            dt_tw = dt_utc.astimezone(tz_tw)
-            if dt_tw.date() == today_tw:
-                today_items.append(n)
-        except Exception:
-            pass
+def save_archive(records):
+    files = defaultdict(list)
+    daily = defaultdict(float)
+    today = datetime.now(TAIPEI).date()
+    current = []
+    for row in records:
+        # Keep UTC file buckets for compatibility. The view and reports use Taiwan dates.
+        files[timestamp(row).astimezone(timezone.utc).date().isoformat()].append(row)
+        day = day_of(row)
+        if day == today:
+            current.append(row)
+        for code, value in row.get("per_company", {}).items():
+            daily[(code, day.isoformat())] += float(value)
+    for date, rows in files.items():
+        path = NEWS_DIR / f"{date}.json"
+        rows.sort(key=timestamp)
+        if not path.exists() or json.loads(path.read_text(encoding="utf-8")) != rows:
+            write_json(path, rows)
+    write_json(NEWS_INDEX, sorted(files, reverse=True))
+    write_json(TODAY_JSON, sorted(current, key=timestamp, reverse=True))
+    write_json(DAILY_JSON, [{"code": c, "date": d, "score": round(v, 4)}
+                           for (c, d), v in sorted(daily.items())])
 
-    write_json(TODAY_JSON, sorted(today_items, key=lambda x: x.get("ts", ""), reverse=True))
-    
-    # Write index file
-    available_dates.sort(reverse=True) # Newest first
-    write_json(NEWS_INDEX, available_dates)
 
-    # 6) Daily sentiment aggregation for sparkline
-    agg = defaultdict(lambda: defaultdict(float))  # agg[code][YYYY-MM-DD] = sum_score
-    for n in all_news:
-        ts = n.get("ts")
-        try:
-            day = datetime.fromisoformat(ts.replace("Z", "+00:00")).date().isoformat()
-        except Exception:
-            day = (datetime.utcnow().date()).isoformat()
-        s = float(n.get("sent_score", 0.0) or 0.0)
-        for c in (n.get("codes") or []):
-            agg[c][day] += s
-
-    daily_rows = []
-    for c, days in agg.items():
-        for day, val in sorted(days.items()):
-            daily_rows.append({"code": c, "date": day, "score": round(val, 3)})
-    write_json(DAILY_JSON, daily_rows)
-
-    print(f"[fetch_and_rank] added={added}, total_records={len(all_news)}")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Refresh stock headlines and Taiwan calendar-day statistics")
+    parser.add_argument("--rebuild", action="store_true", help="replay the latest 60 days locally without RSS")
+    parser.add_argument("--ml", action="store_true", help="use the optional sentiment model for new headlines")
+    args = parser.parse_args(argv)
+    if args.rebuild and args.ml:
+        parser.error("--rebuild only uses local headline rules")
+    symbols = DOCS_DATA / "company_names.json"
+    if args.rebuild and not symbols.exists():
+        parser.error(f"offline rebuild requires {symbols}")
+    names = load_symbols(symbols, refresh=not args.rebuild)["names"]
+    matcher = Matcher(names, load_company_alias())
+    pos, neg = load_sentiment_lexicon()
+    lexicon = {"pos": pos, "neg": neg}
+    records = []
+    seen = set()
+    for path in sorted(NEWS_DIR.glob("*.json")):
+        for row in json.loads(path.read_text(encoding="utf-8")):
+            if row["id"] not in seen:
+                seen.add(row["id"])
+                records.append(row)
+    new = [] if args.rebuild else list(fetch_rows(feed_urls(), seen))
+    records.extend(new)
+    if not records:
+        parser.error("no archived news")
+    end = max(map(day_of, records))
+    start = end - timedelta(days=max(WINDOWS) - 1)
+    model_pair = load_sentiment_model() if args.ml else (None, None)
+    for row in records if args.rebuild else new:
+        if not args.rebuild or day_of(row) >= start:
+            score_headline(row, matcher, lexicon, model_pair)
+    if new:
+        NEWS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with NEWS_LOG.open("a", encoding="utf-8") as handle:
+            for row in new:
+                item = {k: row[k] for k in ("ts", "title", "link", "sent_score", "source_host")}
+                item["per_company_raw"] = row["per_company"]
+                handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+    save_archive(records)
+    publish(DOCS_DATA, records, names)
+    print(f"added={len(new)} total={len(records)} as_of={end} companies={len(names)}")
 
 
 if __name__ == "__main__":
