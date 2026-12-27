@@ -1,6 +1,7 @@
 """Headline matching and calendar-day rollups shared by refresh and offline replay."""
 import csv
 import hashlib
+import math
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -79,16 +80,25 @@ def publish(directory: Path, records, names):
     """One vote per news ID and code, including mentions with no sentiment words."""
     end = max(day_of(row) for row in records)
     days = index_day(records, end)
+    # A missing score must not inflate the number of zero-score mentions.
+    # Reject incomplete inputs before touching any of the six CSV files.
+    for rows in days.values():
+        for row in rows:
+            for code in row["codes"]:
+                value = (row.get("per_company") or {}).get(code)
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError(f"Missing or invalid score for {code} at {row['ts']}")
     as_of = end.isoformat()
     latest = max(timestamp(r) for r in days[end])
     through = latest.astimezone(TAIPEI).isoformat()
     doc = ["# 台股新聞標題統計", "", f"最新收錄時間（台灣） {through}",
-           "", "依記錄時間計算台灣日曆日，末日可能未收齊。分數是標題規則分數總和，"
-           "提及包含零分新聞。同分時依提及數、代號排序。非投資建議。", ""]
+           "", "依記錄時間計算台灣日曆日，末日可能未收齊。分數是標題分數總和，"
+           "提及包含零分新聞。同分時依提及數、代號排序。正、負、零欄分別是該公司各類分數的新聞則數。非投資建議。", ""]
     for window in WINDOWS:
         start = end - timedelta(days=window - 1)
         totals = defaultdict(float)
         hits = defaultdict(int)
+        signs = defaultdict(lambda: [0, 0, 0])
         covered = 0
         for day, rows in days.items():
             if day < start:
@@ -97,24 +107,35 @@ def publish(directory: Path, records, names):
             for row in rows:
                 for code in set(row["codes"]):
                     hits[code] += 1
-                    totals[code] += float(row["per_company"].get(code, 0))
+                    value = row["per_company"][code]
+                    totals[code] += value
+                    if value > 0:
+                        signs[code][0] += 1
+                    elif value < 0:
+                        signs[code][1] += 1
+                    else:
+                        signs[code][2] += 1
         codes = sorted(hits, key=lambda c: (-round(totals[c], 4), -hits[c], c))
         filename = f"leaderboard_{window}d.csv"
         section = len(doc)
         if codes:
-            doc.extend(["| 排名 | 代碼 | 簡稱 | 分數 | 提及 |", "|---:|---:|---|---:|---:|"])
+            if all(signs[c][2] == hits[c] for c in codes):
+                doc.extend(["本期逐則分數全數為零。名次僅依提及數、代號排列。", ""])
+            doc.extend(["| 排名 | 代碼 | 簡稱 | 分數 | 提及 | 正 | 負 | 零 |",
+                        "|---:|---:|---|---:|---:|---:|---:|---:|"])
         else:
             doc.append("期間內沒有可辨識的公司。")
         with (directory / filename).open("w", newline="", encoding="utf-8-sig") as target:
             writer = csv.writer(target, lineterminator="\n")
             writer.writerow(["rank", "code", "score", "hits", "name", "start", "as_of",
-                             "last_article_tw", "days_with_news"])
+                             "last_article_tw", "days_with_news", "positive_hits", "negative_hits", "zero_hits"])
             for i, code in enumerate(codes, 1):
                 score = round(totals[code], 4)
                 name = names.get(code, "")
-                writer.writerow([i, code, score, hits[code], name, start, as_of, through, covered])
+                writer.writerow([i, code, score, hits[code], name, start, as_of, through, covered, *signs[code]])
                 if i <= 15:
-                    doc.append(f"| {i} | {code} | {name} | {score:g} | {hits[code]} |")
+                    pos, neg, zero = signs[code]
+                    doc.append(f"| {i} | {code} | {name} | {score:g} | {hits[code]} | {pos} | {neg} | {zero} |")
         # Version links by content because a static host may cache CSVs longer than JSON.
         version = hashlib.sha256((directory / filename).read_bytes()).hexdigest()[:12]
         doc[section:section] = [f"## {window} 天", "", f"{start} 至 {end}，有新聞的日期共 {covered} 天。"

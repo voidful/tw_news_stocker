@@ -30,11 +30,19 @@ function shift(day, delta) {
   return new Date(Date.parse(day + "T00:00Z") + delta * dayMs).toISOString().slice(0, 10);
 }
 
+function publisherBasis(item) {
+  if (item.publisher) return "rss";
+  if ((item.title || "").includes(" - ")) return "title_suffix";
+  return item.source_host ? "host" : "unknown";
+}
+
 function publisher(item) {
-  if (item.publisher) return item.publisher;
-  const title = item.title || "";
-  const suffix = title.lastIndexOf(" - ");
-  return suffix >= 0 ? title.slice(suffix + 3) : item.source_host || "來源未標示";
+  switch (publisherBasis(item)) {
+    case "rss": return item.publisher;
+    case "title_suffix": return item.title.slice(item.title.lastIndexOf(" - ") + 3);
+    case "host": return item.source_host;
+    default: return "來源未標示";
+  }
 }
 
 function safeLink(link) {
@@ -73,7 +81,8 @@ function notice(text) {
 }
 
 function score(row, code) {
-  const value = Number(row.per_company?.[code] ?? 0);
+  const value = row.per_company?.[code];
+  if (!Number.isFinite(value)) return null;
   const mode = $("trustMask").value;
   const side = value < 0 ? "neg" : "pos";
   const weight = weights[row.source_host];
@@ -103,9 +112,17 @@ function normalize(s) {
 function article(item, codes) {
   const div = node("article", "", "entry");
   const meta = node("div", "", "meta");
-  meta.append(node("span", publisher(item)), node("time", taipei(item.ts)));
+  const basis = publisherBasis(item);
+  const label = {rss: "RSS", title_suffix: "標題尾綴", host: "收錄主機", unknown: ""}[basis];
+  const host = item.source_host;
+  const domain = host && host !== "news.google.com" && host !== publisher(item) ? " · " + host : "";
+  meta.append(node("span", publisher(item) + (label ? "（" + label + "）" : "") + domain),
+    node("time", taipei(item.ts)));
   div.append(meta);
   const link = safeLink(item.link);
+  if (link && new URL(link).hostname === "news.google.com") {
+    meta.append(node("span", "經 Google 新聞轉址"));
+  }
   const title = node(link ? "a" : "span", item.title || "（無標題）");
   if (link) {
     title.href = link;
@@ -115,7 +132,8 @@ function article(item, codes) {
   div.append(title);
   const tags = node("div", "", "meta");
   for (const code of codes) {
-    const label = [code, names[code], format(score(item, code))].filter(Boolean).join(" ");
+    const value = score(item, code);
+    const label = [code, names[code], value === null ? "未計分" : format(value)].filter(Boolean).join(" ");
     tags.append(button(label, () => { $("q").value = code; render(); }, "secondary tag"));
   }
   if (codes.length) div.append(tags);
@@ -147,7 +165,7 @@ function chart(code, rows) {
   return canvas;
 }
 
-function rankRow({code, total, rows}) {
+function rankRow({code, total, rows, positive, negative}) {
   const li = node("li");
   const header = node("div", "", "row");
   const sign = total === 0 ? "" : total > 0 ? "positive" : "negative";
@@ -176,7 +194,9 @@ function rankRow({code, total, rows}) {
   });
   expand.setAttribute("aria-expanded", "false");
   header.append(star, expand);
-  li.append(header, list);
+  const zero = rows.length - positive - negative;
+  const counts = "共 " + rows.length + " 則　正分 " + positive + " · 負分 " + negative + " · 零分 " + zero;
+  li.append(header, node("p", counts, "note"), list);
   return li;
 }
 
@@ -197,6 +217,7 @@ function render() {
   const allowed = new Set([...counts].sort((a, b) => b[1] - a[1])
     .slice(0, k === "top5" ? 5 : 10).map(pair => pair[0]));
   const groups = new Map();
+  const mentioned = new Set();
   current = [];
   for (const item of news) {
     if (k !== "all" && !allowed.has(publisher(item))) continue;
@@ -205,9 +226,14 @@ function render() {
         (query && !normalize(item.title || "").includes(query)))) continue;
     current.push({item, codes});
     for (const code of codes) {
-      if (!groups.has(code)) groups.set(code, {code, total: 0, rows: []});
+      mentioned.add(code);
+      const value = score(item, code);
+      if (value === null) continue;
+      if (!groups.has(code)) groups.set(code, {code, total: 0, rows: [], positive: 0, negative: 0});
       const group = groups.get(code);
-      group.total += score(item, code);
+      group.total += value;
+      if (value > 0) group.positive++;
+      if (value < 0) group.negative++;
       group.rows.push(item);
     }
   }
@@ -229,7 +255,7 @@ function render() {
   $("rankings").hidden = !groups.size;
   const end = $("endDate").value;
   $("asof").textContent = shift(end, 1 - +$("range").value) + " 至 " + end +
-    "　符合條件新聞 " + current.length + " 則，涉及 " + groups.size + " 家公司";
+    "　符合條件新聞 " + current.length + " 則，涉及 " + mentioned.size + " 家公司";
   $("news").replaceChildren();
   $("btnExport").disabled = !current.length;
   visible = 0;
@@ -281,11 +307,14 @@ function csvCell(value) {
 }
 
 function exportCsv() {
-  const rows = [["ts", "code", "score", "title", "link", "host", "taipei_time", "publisher", "name"]];
+  const rows = [["ts", "code", "score", "title", "link", "host", "taipei_time", "publisher", "name",
+    "publisher_basis", "link_host"]];
   for (const {item, codes} of current) {
+    const link = safeLink(item.link);
     for (const code of codes.length ? codes : [""]) {
-      rows.push([item.ts, code, code ? score(item, code) : "", item.title, safeLink(item.link),
-        item.source_host || "", taipei(item.ts), publisher(item), names[code] || ""]);
+      rows.push([item.ts, code, code ? score(item, code) ?? "" : "", item.title, link,
+        item.source_host || "", taipei(item.ts), publisher(item), names[code] || "",
+        publisherBasis(item), link ? new URL(link).hostname : ""]);
     }
   }
   const csv = rows.map(row => row.map(csvCell).join(",")).join("\r\n");

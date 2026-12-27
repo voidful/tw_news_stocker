@@ -75,6 +75,25 @@ class TestNews(unittest.TestCase):
                 self.assertEqual((first["code"], first["hits"]), ("2330", "2"))
                 self.assertEqual(float(second["score"]), -1 if window == 1 else 0)
 
+    def test_cancelled_scores_and_zero_mentions(self):
+        rows = [self.row("台積電成長"), self.row("台積電下修"), self.row("台積電")]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            publish(root, rows, self.names)
+            path = root / "leaderboard_1d.csv"
+            with path.open(encoding="utf-8-sig") as f:
+                item = next(csv.DictReader(f))
+            self.assertEqual(float(item["score"]), 0.0)
+            self.assertEqual([item[k] for k in ("positive_hits", "negative_hits", "zero_hits")], ["1"] * 3)
+            self.assertNotIn("全數為零", (root / "leaderboards.md").read_text(encoding="utf-8"))
+            publish(root, rows[-1:], self.names)
+            self.assertIn("全數為零", (root / "leaderboards.md").read_text(encoding="utf-8"))
+            prior = path.read_bytes()
+            rows[-1]["per_company"].clear()
+            with self.assertRaisesRegex(ValueError, "2330"):
+                publish(root, rows, self.names)
+            self.assertEqual(path.read_bytes(), prior)
+
     def test_duplicate_rss_and_source(self):
         item = ("<item><title>台積電</title><link>https://example.org/a</link>"
                 '<source url="https://publisher.example/">報社</source></item>')

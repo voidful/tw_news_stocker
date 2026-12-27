@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>台股新聞查詢與標題統計</title>
   <link rel="stylesheet" href="css/style.css?v=8bd47a">
-  <script src="js/script.js?v=8bd47a" defer></script>
+  <script src="js/script.js?v=b1addda3e011" defer></script>
 </head>
 <body>
   <main class="container">
@@ -66,7 +66,7 @@
     <button id="retry" class="secondary" hidden>重新載入</button>
     <section id="rankings" aria-labelledby="rankTitle">
       <h2 id="rankTitle">標題分數</h2>
-      <p class="note">依每家公司附近的關鍵字加總。零分表示未命中關鍵字或正負抵銷。資料可能不完整，僅供查找新聞。</p>
+      <p class="note">各公司分開加總。零分可能是沒有命中關鍵字或正負抵銷，同分依則數、代號排列。未計分的提及只列在新聞中。</p>
       <div class="grid">
         <article class="panel"><h3 class="positive">正向前 15 名</h3><ol id="toppos"></ol></article>
         <article class="panel"><h3 class="negative">負向前 15 名</h3><ol id="topneg"></ol></article>
@@ -77,6 +77,7 @@
       </details>
     </section>
     <h2 id="newsTitle" tabindex="-1">新聞與來源</h2>
+    <p class="note">媒體名若取自標題尾綴，請開啟報導核對。Google 新聞轉址不代表原始媒體網址。</p>
     <div id="news"></div>
     <button id="more" class="secondary" hidden>顯示更多</button>
     <footer>時間依收錄檔案的時間戳換算。早期記錄可能存在時差，請以原始報導為準。<a href="https://github.com/voidful/tw_news_stocker#readme">資料與計算方式</a></footer>
