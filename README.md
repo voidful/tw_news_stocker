@@ -3,6 +3,8 @@
 從 [新聞日期索引](docs/data/news_index.json) 和 [最新統計](docs/data/leaderboards.md)
 核對收錄時間。網頁可指定截止日、期間、股票代號、公司簡稱或標題關鍵字，也能追蹤公司及匯出篩選結果。分數只用來整理新聞，不能當作報酬預測或投資建議。
 
+[文件](docs) · [相依套件](requirements.txt) · [測試](tests)
+
 ## 查一天的新聞
 
 1. 在這份專案的根目錄執行 `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs`，開啟 [本機查詢頁](http://127.0.0.1:8000/)。
